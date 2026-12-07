@@ -8,7 +8,7 @@
 class AsyncProgmemResponse : public AsyncWebServerResponse {
 public:
     AsyncProgmemResponse(int code, const std::string& contentType,
-                         const uint8_t* content, size_t len,
+                         const void* content, size_t len,
                          AwsTemplateProcessor callback = nullptr);
     bool sourceValid() const override { return content_ != nullptr; }
 
@@ -16,7 +16,8 @@ protected:
     void pump() override;
 
 private:
-    const uint8_t*  content_;
+    const void*  content_;
+    size_t       offset_{0};   ///< 已经推给传输层的字节数（分片推进用）
 };
 
 #endif

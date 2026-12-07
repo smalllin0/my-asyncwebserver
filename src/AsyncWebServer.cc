@@ -4,7 +4,9 @@
 #include "../src/rewrite/AsyncWebRewrite.h"
 #include "../src/handler/AsyncWebHandler.h"
 #include "../src/handler/AsyncCallbackWebHandler.h"
+#include "my_tls.h"
 #include <atomic>
+#include <cstring>
 
 #define TAG "AsyncWebServer"
 
@@ -25,10 +27,31 @@ AsyncWebServer::AsyncWebServer(uint16_t port)
             }
             auto* self = reinterpret_cast<AsyncWebServer*>(server);
 
-            client->SetRxTimeout(3);
             auto* req = RequestPool::GetInstance().Acquire();
-            if (!req) client->Close();
-            req->init(self, client);
+            if (!req) {
+                client->Close();
+                return;
+            }
+
+            if (!self->tls_enabled_) {
+                client->SetRxTimeout(5);
+                req->init(self, client);
+                return;
+            }
+
+            // HTTPS：先包一层 TLS，再交给请求对象（请求持有 TLS 的所有权）
+            auto& tls_server = TlsServer::GetInstance();
+            auto* tls = tls_server.Accept(client, false);
+            if (tls == nullptr) {
+                ESP_LOGE(TAG, "TLS 升级失败: %s", tls_server.LastError());
+                RequestPool::GetInstance().Release(req);
+                client->Close();
+                return;
+            }
+            // 空闲窗口从 10s 收到 3s：握手本身只要 ~0.5s（含排队的极值也就 1s 出头），
+            // 10s 只会让"建了连接不发数据"的预连接长时间占着 28KB，把堆吃光。
+            client->SetRxTimeout(3);
+            req->initTls(self, tls);
         },
         this
     );
@@ -43,6 +66,32 @@ AsyncWebServer::~AsyncWebServer()
     if (defaultHandler_) {
         delete defaultHandler_;
     }
+}
+
+bool AsyncWebServer::enableTls(size_t tx_capacity, const char* cert_pem, const char* key_pem)
+{
+    if (tls_enabled_) return true;
+    
+    if (!cert_pem || !key_pem) {
+        cert_pem = default_cert_pem;
+        key_pem  = default_key_pem;
+    }
+
+    TlsServerConfig cfg{};
+    cfg.cert_pem    = cert_pem;
+    cfg.key_pem     = key_pem;
+    cfg.tx_capacity = tx_capacity;
+
+    auto& tls_server = TlsServer::GetInstance();
+    if (!tls_server.Begin(cfg)) {
+        ESP_LOGE(TAG, "enableTls 失败: %s", tls_server.LastError());
+        return false;
+    }
+
+    tls_enabled_ = true;
+    ESP_LOGI(TAG, "HTTPS 已启用（证书 %u 字节）",
+             static_cast<unsigned>(strlen(cert_pem)));
+    return true;
 }
 
 /// @brief 添加URL重写规则

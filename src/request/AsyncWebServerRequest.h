@@ -7,7 +7,7 @@
 #include "lwip/err.h"
 #include "../handler/AsyncStaticWebHandler.h"
 #include "AsyncConnection.h"
-#include "PoolNode.h"
+#include "ObjPool.h"
 
 class AsyncConnection;
 class AsyncWebServer;
@@ -21,6 +21,7 @@ class AsyncStaticWebHandler;
 class AsyncCallbackWebHandler;
 class AsyncWebSocket;
 class AsyncWebSocketResponse;
+class TlsConnection;
 
 typedef enum {
     HTTP_GET     = 0b00000001,
@@ -49,17 +50,21 @@ enum RequestedConnectionType {
 
 using AwsResponseFiller = std::function<size_t(uint8_t* buffer, size_t maxLen, size_t index)>;
 
-template<typename T, uint32_t IdleSec>
+template<typename T, uint32_t IdleSec, typename DestroyPolicy>
 class ObjPool;
 
 class AsyncWebServerRequest : public PoolNode<AsyncWebServerRequest> {
 public:
     AsyncWebServerRequest();
+    ~AsyncWebServerRequest() { reset(); }
 
     void onDisconnect(ArDisconnectHandler fn) { onDisconnectfn_ = fn; }
 
     // ---------- public 查询接口（响应类会用到） ----------
+    /// @brief 底层裸 TCP 连接（TLS 模式下是 TLS 之下的那条 TCP）
     AsyncConnection* client()  { return conn_; }
+    /// @brief 本请求是否跑在 TLS 上（HTTPS）
+    bool isTls() const { return tls_ != nullptr; }
     uint8_t          version() const { return version_; }
     WebRequestMethodComposite method() const { return method_; }
     const std::string& url()         const { return url_; }
@@ -128,10 +133,10 @@ public:
                                                  AwsResponseFiller callback,
                                                  AwsTemplateProcessor templateCallback = nullptr);
     AsyncWebServerResponse* beginResponse_P(int code, std::string contentType,
-                                            const uint8_t *content, size_t len,
+                                            const void *content, size_t len,
                                             AwsTemplateProcessor callback = nullptr);
     void send_P(int code, std::string contentType,
-            const uint8_t* content, size_t len,
+            const void* content, size_t len,
             const char* contentEncoding,      // ★ 新增参数
             AwsTemplateProcessor callback = nullptr);
 
@@ -141,7 +146,7 @@ public:
          void(*cb)(void*, size_t) = nullptr, void* ctx = nullptr);
     void flush();
     void close();
-    inline void OnDrain(DrainCb cb, void* arg) { conn_->OnDrain(cb, arg); }
+    void OnDrain(DrainCb cb, void* arg);
 
 
 private:
@@ -157,13 +162,27 @@ private:
     friend class AsyncWebSocketResponse;
     friend class AsyncWebSocketClient;
     friend class AsyncWebSocket;
-    template<typename T, uint32_t IdleSec>
-    friend class ObjPool;
+    template<typename T, uint32_t IdleSec, typename DestroyPolicy>
+    class ObjPool;
 
-    ~AsyncWebServerRequest() { reset(); }
 
     void init(AsyncWebServer* server, AsyncConnection* client);
+    /// @brief TLS 模式初始化：明文通道来自 TlsConnection，conn_ 指向其底层 TCP
+    /// @note 接管 tls 的所有权：底层连接回收时负责 delete
+    void initTls(AsyncWebServer* server, TlsConnection* tls);
     void reset();
+    /// @brief 连接回收：断开通知 → 清请求 → 销毁 TLS → 归还池子
+    void resetAndRelease();
+
+    // ---------- 传输层抽象（HTTP / HTTPS 两条路径） ----------
+    // 全部在 .cc 里实现：这里只做转发，避免把 my_tls.h 泄漏到每个 TU
+    bool xAppend(const void* data, size_t len, uint8_t flags,
+                 void(*cb)(void*, size_t), void* ctx);
+    void xFlush();
+    void xClose();
+    void xSetRxTimeout(uint16_t second);
+    void xOnDrain(DrainCb cb, void* arg);
+    void initCommon(AsyncWebServer* server);
 
     inline void onPoll();
     inline void onErr(err_t error);
@@ -186,6 +205,7 @@ private:
 
     char*                   fileName_{nullptr};
     AsyncConnection*        conn_;
+    TlsConnection*          tls_{nullptr};      ///< 非空表示 HTTPS，conn_ 是它下面的 TCP
     AsyncWebServer*         server_;
     AsyncWebHandler*        handler_{nullptr};
     AsyncWebServerResponse* response_{nullptr};

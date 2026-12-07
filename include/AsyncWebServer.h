@@ -31,7 +31,17 @@ class AsyncWebServer {
 public:
     AsyncWebServer(uint16_t port);
     ~AsyncWebServer();
-    
+
+    /// @brief 把服务器切换成 HTTPS（TLS 服务端）
+    /// @param cert_pem 服务端证书链（PEM，NUL 结尾，可含多级）
+    /// @param key_pem  服务端私钥（PEM，NUL 结尾）
+    /// @param tx_capacity 每连接明文待发缓冲（默认使用MyTLS配置）
+    /// @return false 表示证书/私钥解析失败，可用 TlsServer::LastError() 查看原因
+    /// @note 必须在 begin() 之前调用；端口通常改用 443
+    bool enableTls(size_t tx_capacity = 0, const char* cert_pem = nullptr,
+                     const char* key_pem = nullptr);
+    bool isTls() const { return tls_enabled_; }
+
     void begin() {
         server_.SetNoDelay(true);
         server_.Begin();
@@ -80,6 +90,7 @@ protected:
     LinkedList<AsyncWebRewrite*>    rewrites_;          // URL重写规则链
     LinkedList<AsyncWebHandler*>    handlers_;          // 处理器链
     AsyncCallbackWebHandler*        defaultHandler_;    // 默认处理器（处理未被处理器链匹配项）
+    bool                            tls_enabled_{false};// 是否走 TLS（enableTls 后置位）
 };
 
 #endif

@@ -31,6 +31,12 @@ bool AsyncWebSocket::canHandle(AsyncWebServerRequest* req)
         return false;
     }
 
+    // WebSocket 直接操作裸 TCP（AsyncWebSocketClient 持有 AsyncConnection*），
+    // 不支持 TLS：HTTPS 下直接拒绝，避免明文帧从 TLS 连接里漏出去
+    if (req->isTls()) {
+        return false;
+    }
+
     if (req->method_ != HTTP_GET
         || req->url_ != uri_
         || !req->isExpectedRequestedConnType(RCT_WS)) {

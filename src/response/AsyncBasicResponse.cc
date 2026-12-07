@@ -17,6 +17,6 @@ AsyncBasicResponse::AsyncBasicResponse(uint16_t code, const std::string& content
 void AsyncBasicResponse::pump()
 {
     if (done_) return;
-    req_->append(content_.c_str(), content_.length(), TCP_WRITE_FLAG_COPY);
+    req_->append(content_.c_str(), content_.length());
     done_ = true;
 }

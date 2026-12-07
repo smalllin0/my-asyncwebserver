@@ -4,6 +4,7 @@
 #ifndef ASYNCWEBSOCKETCLIENT_H_
 #define ASYNCWEBSOCKETCLIENT_H_
 
+#include "lwip/ip_addr.h"   // ip_addr_t：显式引入，不依赖上层头传递
 #include "../StringArray.h"
 #include "AsyncWebSocketBasicMessage.h"
 #include "AsyncWebSocketMultiMessage.h"

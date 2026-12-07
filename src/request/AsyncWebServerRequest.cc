@@ -2,6 +2,7 @@
 // =============================================================
 // 文件：AsyncWebServerRequest.cc
 // =============================================================
+#include "lwip/tcp.h"   // TCP_WRITE_FLAG_MORE：显式引入，不依赖上层头传递
 #include "RequestPool.h"
 #include "AsyncWebServerRequest.h"
 #include <esp_log.h>
@@ -18,6 +19,7 @@
 #include "../handler/AsyncWebHandler.h"
 #include "../WebAuthentication.h"
 #include "../tools.h"
+#include "my_tls.h"
 
 #define TAG "AsyncWebServerRequest"
 #define __is_param_char(c) ((c) && ((c)!='{') && ((c)!='[') && ((c)!='&') && ((c)!='='))
@@ -56,9 +58,8 @@ AsyncWebServerRequest::AsyncWebServerRequest()
     , pathParams_(LinkedList<std::string*>([](std::string* path){ delete path; }))
 { }
 
-void AsyncWebServerRequest::init(AsyncWebServer* server, AsyncConnection* conn)
+void AsyncWebServerRequest::initCommon(AsyncWebServer* server)
 {
-    conn_     = conn;
     server_     = server;
     handler_    = nullptr;
     response_   = nullptr;
@@ -68,6 +69,7 @@ void AsyncWebServerRequest::init(AsyncWebServer* server, AsyncConnection* conn)
     tmp_            = empty_string;
     isFragmented_   = false;
     parseState_     = PARSE_REQ_START;
+
     version_        = 1;
     method_         = HTTP_ANY;
     url_            = empty_string;
@@ -96,6 +98,13 @@ void AsyncWebServerRequest::init(AsyncWebServer* server, AsyncConnection* conn)
     itemFileName_       = empty_string;
     itemType_           = empty_string;
     itemValue_          = empty_string;
+}
+
+void AsyncWebServerRequest::init(AsyncWebServer* server, AsyncConnection* conn)
+{
+    conn_       = conn;
+    tls_        = nullptr;
+    initCommon(server);
 
     // 数据到达
     conn->OnData([](void* ctx, void* data, size_t len) {
@@ -119,16 +128,63 @@ void AsyncWebServerRequest::init(AsyncWebServer* server, AsyncConnection* conn)
 
     // 回收前清理
     conn->OnRelease([](void* arg) {
-        auto* req = (AsyncWebServerRequest*)arg;
-        req->onDisconnect();
-        req->reset();
-        RequestPool::GetInstance().Release(req);
+        reinterpret_cast<AsyncWebServerRequest*>(arg)->resetAndRelease();
     }, this);
+}
+
+void AsyncWebServerRequest::initTls(AsyncWebServer* server, TlsConnection* tls)
+{
+    tls_        = tls;
+    conn_       = tls ? tls->Tcp() : nullptr;
+    initCommon(server);
+    if (!tls || !conn_) return;
+
+    // 明文通道：TLS 握手完成并解密后才会回调到这里
+    tls->OnData([](void* ctx, void* data, size_t len) {
+        auto* req = reinterpret_cast<AsyncWebServerRequest*>(ctx);
+        req->onData((void*)data, len);
+    }, this);
+
+    // TLS 层错误（握手失败、解密失败、对端 close_notify）
+    tls->OnError([](void* r, err_t err) {
+        auto* req = reinterpret_cast<AsyncWebServerRequest*>(r);
+        req->onErr(err);
+    }, this);
+
+    // TLS 发送缓冲排空 → 由 response 在 doRespond() 里注册自己的 OnDrain 驱动 pump
+    // OnPoll 只在 TCP 层有意义，TLS 模式不注册
+    // 回收前清理：TLS 对象的所有权在我们手上
+    conn_->OnRelease([](void* arg) {
+        reinterpret_cast<AsyncWebServerRequest*>(arg)->resetAndRelease();
+    }, this);
+}
+
+void AsyncWebServerRequest::resetAndRelease()
+{
+    onDisconnect();
+    reset();
+    auto* t = tls_;
+    tls_  = nullptr;
+    conn_ = nullptr;
+    if (t) {
+        // 先摘掉所有回调：这个请求马上会被另一个连接复用
+        t->OnData(nullptr, nullptr);
+        t->OnError(nullptr, nullptr);
+        t->OnDrain(nullptr, nullptr);
+        t->OnClose(nullptr, nullptr);
+        // 连接回收是同步发生在 Close() 调用栈里的，可能正处在 TLS 帧内，
+        // 所以走 Release()（最外层退出后再析构）而不是 delete
+        t->Release();
+    }
+    RequestPool::GetInstance().Release(this);
 }
 
 void AsyncWebServerRequest::onErr(err_t error)
 {
-    ESP_LOGE(TAG, "Request err, err code=%d", error);
+    // 降为 DEBUG：这条只是"兜底上报"，真正的错误码和阶段已经在
+    // my-tls 里打过了（TLS error / peer rejected cert）。
+    // 之前在 TLS 下会和 my-tls 的日志成对出现，把串口刷满。
+    ESP_LOGD(TAG, "Request err, err code=%d", error);
 }
 
 /// @brief 断开回调
@@ -213,8 +269,9 @@ void AsyncWebServerRequest::onData(void* buf, size_t len)
                     send(501);
                 }
             }
+        } else {
+            break;
         }
-        break;
     }
 }
 
@@ -231,7 +288,7 @@ void AsyncWebServerRequest::parseLine(char* start, char* end)
     if (parseState_ == PARSE_REQ_START) {
         if (is_empty_line) {
             parseState_ = PARSE_REQ_FAIL;
-            conn_->Close();
+            xClose();
             ESP_LOGE(TAG, "解析失败: 请求行为空.");
         } else {
             parseReqLine(start, end);
@@ -250,8 +307,8 @@ void AsyncWebServerRequest::parseLine(char* start, char* end)
 
             if (expectingContinue_) {
                 static const char* response = "HTTP/1.1 100 Continue\r\n\r\n";
-                conn_->Append((void*)response, strlen(response), TCP_WRITE_FLAG_MORE);
-                conn_->Flush();
+                xAppend((void*)response, strlen(response), TCP_WRITE_FLAG_MORE, nullptr, nullptr);
+                xFlush();
             }
             if (contentLength_) {
                 parseState_ = PARSE_REQ_BODY;
@@ -796,13 +853,13 @@ void AsyncWebServerRequest::send(AsyncWebServerResponse* response)
 {
     response_ = response;
     if (response_ == nullptr) {
-        conn_->Close();
+        xClose();
         onDisconnectfn_();
         return;
     }
 
     if (response_->sourceValid()) {
-        conn_->SetRxTimeout(0);
+        xSetRxTimeout(0);
         response_->respond(this);
     } else {
         delete response_;
@@ -978,7 +1035,7 @@ AsyncWebServerResponse* AsyncWebServerRequest::beginChunkedResponse(std::string 
 }
 
 AsyncWebServerResponse* AsyncWebServerRequest::beginResponse_P(int code, std::string contentType,
-                                                               const uint8_t *content, size_t len,
+                                                               const void *content, size_t len,
                                                                AwsTemplateProcessor callback)
 {
     return new AsyncProgmemResponse(code, std::move(contentType), content, len,
@@ -987,7 +1044,7 @@ AsyncWebServerResponse* AsyncWebServerRequest::beginResponse_P(int code, std::st
 
 // AsyncWebServerRequest.cc
 void AsyncWebServerRequest::send_P(int code, std::string contentType,
-                                   const uint8_t* content, size_t len,
+                                   const void* content, size_t len,
                                    const char* contentEncoding,
                                    AwsTemplateProcessor callback)
 {
@@ -1003,8 +1060,8 @@ void AsyncWebServerRequest::send_P(int code, std::string contentType,
 /// @note 必须在 OnDrain 触发后调用（此时 SendPool 已空）
 void AsyncWebServerRequest::finishResponse()
 {
-    if (conn_) {
-        conn_->OnDrain(nullptr, nullptr);   // ★ 先清 drain 回调，防止悬空
+    if (conn_ || tls_) {
+        xOnDrain(nullptr, nullptr);   // ★ 先清 drain 回调，防止悬空
     }
     auto* r = response_;
     response_ = nullptr;
@@ -1013,20 +1070,60 @@ void AsyncWebServerRequest::finishResponse()
     }
 }
 
+// ============================================================
+// 传输层转发：HTTP 走 AsyncConnection，HTTPS 走 TlsConnection
+// ============================================================
+
+bool AsyncWebServerRequest::xAppend(const void* data, size_t len, uint8_t flags,
+                                    void(*cb)(void*, size_t), void* ctx)
+{
+    if (tls_) return tls_->Append(data, len, flags, cb, ctx);
+    return conn_ && conn_->Append(data, len, flags, cb, ctx);
+}
+
+void AsyncWebServerRequest::xFlush()
+{
+    if (tls_) { tls_->Flush(); return; }
+    if (conn_) conn_->Flush();
+}
+
+void AsyncWebServerRequest::xClose()
+{
+    if (tls_) { tls_->Close(); return; }
+    if (conn_) conn_->Close();
+}
+
+void AsyncWebServerRequest::xSetRxTimeout(uint16_t second)
+{
+    if (tls_) { tls_->SetRxTimeout(second); return; }
+    if (conn_) conn_->SetRxTimeout(second);
+}
+
+void AsyncWebServerRequest::xOnDrain(DrainCb cb, void* arg)
+{
+    if (tls_) { tls_->OnDrain(cb, arg); return; }
+    if (conn_) conn_->OnDrain(cb, arg);
+}
+
 bool AsyncWebServerRequest::append(const void* data, size_t len, uint8_t flags,
      void(*cb)(void*, size_t), void* ctx)
 {
-    return conn_ && conn_->Append(data, len, flags, cb, ctx);
+    return xAppend(data, len, flags, cb, ctx);
 }
 
 void AsyncWebServerRequest::flush()
 {
-    if (conn_) conn_->Flush();
+    xFlush();
 }
 
 void AsyncWebServerRequest::close()
 {
-    if (conn_) conn_->Close();
+    xClose();
+}
+
+void AsyncWebServerRequest::OnDrain(DrainCb cb, void* arg)
+{
+    xOnDrain(cb, arg);
 }
 
 

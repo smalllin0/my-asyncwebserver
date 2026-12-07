@@ -1,4 +1,5 @@
 // AsyncCallbackResponse.cc
+#include "lwip/tcp.h"   // TCP_WRITE_FLAG_MORE：显式引入，不依赖上层头传递
 #include "AsyncCallbackResponse.h"
 #include "../request/AsyncWebServerRequest.h"
 

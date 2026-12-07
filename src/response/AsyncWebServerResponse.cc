@@ -1,3 +1,4 @@
+#include "lwip/tcp.h"   // TCP_WRITE_FLAG_MORE：显式引入，不依赖上层头传递
 #include "AsyncWebServerResponse.h"
 #include "../header/AsyncWebHeader.h"
 #include "../header/DefaultHeaders.h"

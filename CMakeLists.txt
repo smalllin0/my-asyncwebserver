@@ -36,10 +36,12 @@ idf_component_register(
         "include"
     EMBED_TXTFILES
         "assets/404.html.gz"
+
     REQUIRES 
         "littlefs"
         "mbedtls"
         "esp_timer"
         "my-sysinfo"
         "my-asynctcp"
+        "my-tls"
 )

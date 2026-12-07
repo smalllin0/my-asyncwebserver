@@ -1,4 +1,5 @@
 // AsyncWebSocketResponse.cc
+#include "lwip/tcp.h"   // TCP_WRITE_FLAG_COPY：显式引入，不依赖上层头传递
 #include "AsyncWebSocketResponse.h"
 #include "mbedtls/base64.h"
 #include "psa/crypto.h"
