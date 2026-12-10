@@ -1,47 +1,23 @@
-set(HTML_DIR "${CMAKE_CURRENT_SOURCE_DIR}/assets")
-set(HTML_FILES
-    "404.html"
-)
-foreach(html_file ${HTML_FILES})
-    set(html_path "${HTML_DIR}/${html_file}")
-    set(gz_path "${HTML_DIR}/${html_file}.gz")
-
-    if(NOT EXISTS "${gz_path}")
-        execute_process(
-            COMMAND gzip -9 -c ${html_path}
-            OUTPUT_FILE ${gz_path}
-        )
-    endif()
-endforeach()
-
-
-file(GLOB SOURCE_CODE
-    "src/*.cc"
-    "src/handler/*.cc"
-    "src/header/*.cc"
-    "src/parameter/*.cc"
-    "src/request/*.cc"
-    "src/response/*.cc"
-    "src/rewrite/*.cc"
-    "src/socket/*.cc"
-)
-
-
-
-
 idf_component_register(
-    SRCS 
-        ${SOURCE_CODE}
-    INCLUDE_DIRS 
+    SRCS
+        "src/http/HttpMessage.cc"
+        "src/http/HttpParser.cc"
+        "src/http/HttpSerializer.cc"
+        "src/http/MultipartReader.cc"
+        "src/http/WsCodec.cc"
+        "src/server/HttpResponse.cc"
+        "src/server/HttpRequest.cc"
+        "src/server/HttpHandler.cc"
+        "src/server/HttpServer.cc"
+        "src/server/WebSocket.cc"
+        "src/server/Handshake.cc"
+        "src/server/WebAuthentication.cc"
+        "src/client/HttpClient.cc"
+        "src/client/WsClient.cc"
+    INCLUDE_DIRS
         "include"
-    EMBED_TXTFILES
-        "assets/404.html.gz"
-
-    REQUIRES 
-        "littlefs"
+    REQUIRES
+        "my-asynctcp"   # net::ITransport / net::ConnTransport
+        "my-tls"        # net::TlsTransport
         "mbedtls"
-        "esp_timer"
-        "my-sysinfo"
-        "my-asynctcp"
-        "my-tls"
 )
