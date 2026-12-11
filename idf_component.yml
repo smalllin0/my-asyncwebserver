@@ -1,7 +1,7 @@
 description: 异步 HTTP / WebSocket 组件（服务端 + 客户端，v2 分层实现）
 license: "Apache-2.0"
 repository: git@github.com:smalllin0/my-asyncwebserver.git
-version: 2.0.2
+version: 2.0.3
 dependencies:
   idf: '>=6.0'
   smallin/my-asynctcp: '>=1.7.1'
