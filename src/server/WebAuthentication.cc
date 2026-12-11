@@ -4,7 +4,6 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
-
 #include "Handshake.h"
 #include "mbedtls/base64.h"
 #include "psa/crypto.h"
@@ -165,8 +164,8 @@ namespace aw {
     std::string RequestDigestChallenge(const char* realm) 
     {
         const char* r = (realm && *realm) ? realm : "asyncesp";
-        return fmt::format(R"(realm="{}", qop="auth", nonce="{}", opaque="{}")",
-                   r, RandomHex(16), RandomHex(16));
+        return std::string(R"(realm=")") + r + R"(", qop="auth", nonce=")"
+                + RandomHex(16) + R"(", opaque=")" + RandomHex(16) + '"';
     }
 
     /// @brief 摘要认证的 MD5 哈希计算
