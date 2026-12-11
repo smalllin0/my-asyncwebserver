@@ -13,6 +13,11 @@
 
 #define TAG "AW"
 
+// 404 兜底页：CMake 用 gzip -9 生成 assets/aw_404.html.gz 并 EMBED_TXTFILES 嵌入
+// （名字带 aw_ 前缀是为了不和 my-wifi 的 404.html.gz 撞符号；末字节是 NUL）
+extern const char page404_start[] asm("_binary_aw_404_html_gz_start");
+extern const char page404_end[]   asm("_binary_aw_404_html_gz_end");
+
 namespace aw {
 
     using net::kWriteCopy;
@@ -32,6 +37,47 @@ namespace aw {
                 }
             }
             return true;
+        }
+
+        /// @brief 大小写不敏感地判断 s 里是否含 token（用于 Accept-Encoding: gzip）
+        bool ContainsI(const std::string& s, const char* token) {
+            const size_t n = std::strlen(token);
+            if (n == 0 || s.size() < n) return false;
+            for (size_t i = 0; i + n <= s.size(); ++i) {
+                size_t j = 0;
+                while (j < n && std::tolower(static_cast<unsigned char>(s[i + j])) ==
+                                std::tolower(static_cast<unsigned char>(token[j]))) {
+                    ++j;
+                }
+                if (j == n) return true;
+            }
+            return false;
+        }
+
+        /// @brief EMBED_TXTFILES 会在末尾补一个 NUL，长度要减掉
+        inline size_t EmbeddedBinSize(const char* start, const char* end) {
+            return static_cast<size_t>(end - start) - 1;
+        }
+
+        /// @brief 发送 404 兜底页（内嵌 gz）；客户端不接受 gzip 时退回纯文本
+        /// @param close true 表示回完就关连接
+        void Send404Page(HttpRequest& req, bool close) {
+            const bool gzip = ContainsI(req.header("Accept-Encoding"), "gzip");
+
+            if (gzip) {
+                auto* r = new StaticResponse(404, page404_start,
+                                             EmbeddedBinSize(page404_start, page404_end));
+                r->SetContentType("text/html; charset=utf-8");
+                r->AddHeader("Content-Encoding", "gzip");
+                r->AddHeader("Vary", "Accept-Encoding");
+                if (close) r->SetKeepAlive(false);
+                req.Send(r);
+                return;
+            }
+
+            auto* r = new BasicResponse(404, "text/plain", "Not Found");
+            if (close) r->SetKeepAlive(false);
+            req.Send(r);
         }
 
     }  // namespace
@@ -314,7 +360,7 @@ namespace aw {
 
         if (handler_) handler_->HandleRequest(req_);
         if (in_use_ && handler_ && !req_.ResponseStarted()) {
-            req_.Send(404, "text/plain", "Not Found");
+            Send404Page(req_, false);
         }
     }
 
@@ -344,6 +390,10 @@ namespace aw {
         if (early_response_) return;
         early_response_ = true;
         req_.Init(server_, this, &parser_.Message());
+        if (code == 404) {                 // 404 统一发内嵌兜底页
+            Send404Page(req_, close);
+            return;
+        }
         auto* response = new BasicResponse(code, "text/plain", text);
         if (close) response->SetKeepAlive(false);
         req_.Send(response);
@@ -566,13 +616,13 @@ namespace aw {
         std::string path;
         bool gzip = false;
         if (!Resolve(req, &path, &gzip)) {
-            req.Send(404, "text/plain", "Not Found");
+            Send404Page(req, false);
             return;
         }
 
         struct stat st{};
         if (::stat(path.c_str(), &st) != 0 || S_ISDIR(st.st_mode)) {
-            req.Send(404, "text/plain", "Not Found");
+            Send404Page(req, false);
             return;
         }
 
@@ -593,7 +643,7 @@ namespace aw {
         auto* response = new FileResponse(path, "", false);
         if (!response->Valid()) {
             delete response;
-            req.Send(404, "text/plain", "Not Found");
+            Send404Page(req, false);
             return;
         }
         if (gzip) response->AddHeader("Vary", "Accept-Encoding");

@@ -1,4 +1,4 @@
-menu "my-asyncwebserver"
+menu "MyAsyncWebServer 组件配置"
 
 config MY_AW_MAX_CONNECTIONS
     int "并发 HTTP 连接上限（会话槽）"
@@ -9,11 +9,10 @@ config MY_AW_MAX_CONNECTIONS
         所以这是"并发 TCP 连接数"的上限，不是请求数。
         必须与 lwIP 的 CONFIG_LWIP_MAX_SOCKETS 同量级（后者还要留 listen fd
         和客户端 socket），否则多出来的连接会 accept 后立刻 close，客户端
-        表现为 RST/Empty reply。经验值：MAX_SOCKETS ≥ 本值 + 2。
+        表现为 RST/Empty reply。
         每个槽是常驻静态对象（sizeof(HttpSession) ≈ 984 字节，直接吃 .bss，
         等于等量减少 heap）。16 个约 16 KB 静态 + 响应期 2×2 KB/活跃文件响应。
-        若 heap 本来就紧张，先降低 CONFIG_LWIP_MAX_SOCKETS / TCP_SND_BUF，
-        而不是缩会话池 —— 池太小对 -c N 压测是零余量，accept 会直接失败。
+        若 heap 本来就紧张，先降低 CONFIG_LWIP_MAX_SOCKETS / TCP_SND_BUF。
 
 config MY_AW_MAX_HEAD_KB
     int "单个报文头上限（KB）"

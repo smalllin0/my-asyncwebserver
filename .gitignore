@@ -1,6 +1,5 @@
 dist/
 *.gz
-idf_component.yml
 build/
 wget-log
 test/
