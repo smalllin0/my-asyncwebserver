@@ -50,5 +50,6 @@ idf_component_register(
     REQUIRES
         "my-asynctcp"   # net::ITransport / net::ConnTransport
         "my-tls"        # net::TlsTransport
+        "my-background" # 会话池空闲收缩任务投递
         "mbedtls"
 )

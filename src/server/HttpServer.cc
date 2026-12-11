@@ -3,18 +3,21 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <new>
 #include <sys/stat.h>
 
 #include "HttpSession.h"
 #include "aw/HttpResponse.h"
 #include "aw/WebSocket.h"
 #include "esp_log.h"
+#include "my_background.h"
 #include "my_tls.h"
 
 #define TAG "AW"
 
-// 404 兜底页：CMake 用 gzip -9 生成 assets/aw_404.html.gz 并 EMBED_TXTFILES 嵌入
-// （名字带 aw_ 前缀是为了不和 my-wifi 的 404.html.gz 撞符号；末字节是 NUL）
+// 404 兜底页：CMake 用 gzip -9 -n 生成 assets/aw_404.html.gz 并 EMBED_TXTFILES 嵌入
+// （名字带 aw_ 前缀：EMBED_TXTFILES 只用 basename 生成符号，
+//   叫 404.html.gz 会和其它组件里的同名文件撞符号；末字节是 NUL）
 extern const char page404_start[] asm("_binary_aw_404_html_gz_start");
 extern const char page404_end[]   asm("_binary_aw_404_html_gz_end");
 
@@ -92,34 +95,154 @@ namespace aw {
         return pool;
     }
 
+    SessionPool::SessionPool()
+    {
+        idle_timer_ = xTimerCreate(
+            "SessIdle",
+            pdMS_TO_TICKS(kIdleShrinkSec * 1000),
+            pdFALSE,                       // 一次性：每次 Acquire/Release 重新 Arm
+            this,
+            &SessionPool::OnIdleTimer);
+        if (!idle_timer_) {
+            ESP_LOGE(TAG, "会话空闲定时器创建失败：会话池将不按时收缩");
+        }
+    }
+
+    SessionPool::~SessionPool()
+    {
+        if (idle_timer_) {
+            xTimerDelete(idle_timer_, portMAX_DELAY);
+            idle_timer_ = nullptr;
+        }
+    }
+
+    /// @brief 有会话活动就重置空闲计时（MyBackground 线程调用）
+    void SessionPool::ArmTimer()
+    {
+        if (idle_timer_) xTimerReset(idle_timer_, 0);
+    }
+
     /// @brief 申请一个会话
+    /// @note 先用空闲槽；没有空闲槽但已创建数未达上限时 nothrow 新建一个；
+    ///       分配失败与触顶都返回 nullptr，由 OnAccept 关连接（绝不 abort）。
     HttpSession* SessionPool::Acquire() 
     {
+        ArmTimer();   // 整池静默计时从"最后一次申请或释放"算起
+
+        // 1. 空闲槽优先：复用已撑大内部缓冲的对象，避免重新 malloc
         for (size_t i = 0; i < kCapacity; ++i) {
-            if (!used_[i]) {
-                used_[i] = true;
-                return &slots_[i];
+            if (slots_[i] && !used_[i]) {
+                used_[i]  = true;
+                tick_[i]  = ++tick_seq_;
+                return slots_[i];
             }
         }
-        // 池满：把每个槽的状态打出来
-        ESP_LOGW("AW", "会话池满（容量 %u），各槽状态：", (unsigned)kCapacity);
-        for (size_t i = 0; i < kCapacity; ++i) {
-            ESP_LOGW("AW", "  [%u] in_use=%d conn=%d resp=%d ws=%d",
-                    (unsigned)i, (int)slots_[i].InUse(),
-                    (int)slots_[i].HasTransport(), (int)slots_[i].ResponsePending(),
-                    (int)slots_[i].Upgraded());
+
+        // 2. 未达上限：按需创建
+        if (created_ < kCapacity) {
+            HttpSession* s = new (std::nothrow) HttpSession();
+            if (!s) {
+                ESP_LOGW("AW", "会话创建失败：new HttpSession 返回 null（已建 %u）",
+                         (unsigned)created_);
+                return nullptr;
+            }
+            for (size_t i = 0; i < kCapacity; ++i) {
+                if (!slots_[i]) {
+                    slots_[i] = s;
+                    used_[i]  = true;
+                    tick_[i]  = ++tick_seq_;
+                    ++created_;
+                    return s;
+                }
+            }
+            // 理论上到不了（created_ < kCapacity 时必有空位），防御性释放
+            delete s;
         }
+
+        // 3. 池满（全部已创建且都在用）
+        #if CONFIG_DEBUG_ASYNC_WEBSERVER
+            ESP_LOGW("AW", "会话池满（上限 %u，已建 %u），各槽状态：",
+                    (unsigned)kCapacity, (unsigned)created_);
+            for (size_t i = 0; i < kCapacity; ++i) {
+                ESP_LOGW("AW", "  [%u] created=%d in_use=%d",
+                        (unsigned)i, (int)(slots_[i] != nullptr), (int)used_[i]);
+            }
+        #endif
+
         return nullptr;
     }
 
-    /// @brief 释放一个会话
+    /// @brief 归还一个会话
+    /// @note 只标记空闲 + 重置空闲计时；实际回收交给 30 秒定时器投递的后台任务，
+    ///       session 此刻已 DetachTransport、摘掉全部异步回调，到时 delete 安全。
     void SessionPool::Release(HttpSession* session) {
+        ArmTimer();   // 与 Acquire 对称：归还也算"有活动"
+
         for (size_t i = 0; i < kCapacity; ++i) {
-            if (&slots_[i] == session) {
-                used_[i] = false;
-                return;
-            }
+            if (slots_[i] != session) continue;
+            used_[i] = false;
+            tick_[i] = ++tick_seq_;   // 刚归还的标成最热，收缩时优先保留
+            return;
         }
+    }
+
+    /// @brief 空闲定时器到期（Timer 守护任务上下文）
+    /// @note 绝不在这里碰池数据（它只属于 MyBackground 线程），只投递收缩任务。
+    void SessionPool::OnIdleTimer(TimerHandle_t t)
+    {
+        auto* pool = static_cast<SessionPool*>(pvTimerGetTimerID(t));
+        if (!pool) return;
+
+        // 已有收缩任务在队列/在跑就不重复投递
+        bool expected = false;
+        if (!pool->shrink_scheduled_.compare_exchange_strong(expected, true)) return;
+
+        if (!MyBackground::GetInstance().Schedule(
+                "SessShrink", &SessionPool::ShrinkTask,
+                &SessionPool::ShrinkFreed, pool)) {
+            pool->shrink_scheduled_.store(false);
+            ESP_LOGW(TAG, "会话收缩任务调度失败，空闲会话暂留");
+        }
+    }
+
+    /// @brief 后台线程执行的收缩：回收多余空闲槽，保留最热 kMinIdle 个
+    /// @note 一次性定时器到期后不再自动重跑；若期间有会话活动，ArmTimer 会重新计时。
+    void SessionPool::ShrinkIdle()
+    {
+        size_t idle = 0;
+        for (size_t i = 0; i < kCapacity; ++i) {
+            if (slots_[i] && !used_[i]) ++idle;
+        }
+        if (idle <= kMinIdle) return;
+
+        const size_t before = created_;
+        while (idle > kMinIdle) {
+            size_t cold = kCapacity;
+            for (size_t j = 0; j < kCapacity; ++j) {
+                if (!slots_[j] || used_[j]) continue;
+                if (cold == kCapacity || tick_[j] < tick_[cold]) cold = j;
+            }
+            if (cold == kCapacity) break;   // 没有可回收的，防御
+            delete slots_[cold];
+            slots_[cold] = nullptr;
+            tick_[cold]  = 0;
+            --created_;
+            --idle;
+        }
+        #ifdef CONFIG_DEBUG_ASYNC_WEBSERVER
+            ESP_LOGI(TAG, "会话池空闲收缩：%u → %u 个对象（保留 %u 个空闲）", (unsigned)before, (unsigned)created_, (unsigned)kMinIdle);
+        #endif
+    }
+
+    bool SessionPool::ShrinkTask(void* arg)
+    {
+        static_cast<SessionPool*>(arg)->ShrinkIdle();
+        return false;   // 一次性任务
+    }
+
+    void SessionPool::ShrinkFreed(void* arg)
+    {
+        static_cast<SessionPool*>(arg)->shrink_scheduled_.store(false);
     }
 
 // ============================================================

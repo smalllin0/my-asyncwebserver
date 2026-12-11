@@ -9,8 +9,12 @@
 // HTTP 与 HTTPS 的差异在 Attach 时就已消失（transport 不同而已）。
 // ============================================================
 
+#include <atomic>
 #include <cstdint>
 #include <string>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/timers.h"
 
 #include "aw/HttpMessage.h"
 #include "aw/HttpParser.h"
@@ -100,8 +104,14 @@ namespace aw {
         uint64_t      part_size_{0};            // 当前 part 已交付字节数
     };
 
-    /// @brief 固定大小会话池（只在 MyBackground 线程访问）
-    /// @note 容量与 lwIP 的 CONFIG_LWIP_MAX_SOCKETS（含 listen fd）同量级
+    /// @brief 弹性会话池（池数据只在 MyBackground 线程访问）
+    /// @note 对象按需 nothrow 创建，上限 kCapacity，不会预占 12 个 HttpSession 的 .bss。
+    ///       归还时只标记空闲、不打时间戳；由一次性空闲定时器负责收缩：
+    ///       连续 kIdleShrinkSec 秒没有任何 Acquire/Release（整池静默），
+    ///       定时器到期 → 投递后台任务 → 回收"最冷"的空闲槽，直到只剩 kMinIdle 个。
+    ///       归还路径已先 DetachTransport 摘掉 transport 的三个回调，
+    ///       此刻 delete 不会有指向该会话的异步引用。
+    /// @warning 定时器回调跑在 Timer 守护任务，绝不直接碰 slots_/used_，只投递任务。
     class SessionPool {
     public:
         static SessionPool& Instance();
@@ -110,13 +120,34 @@ namespace aw {
         void         Release(HttpSession* session);
 
     private:
+        SessionPool();
+        ~SessionPool();
+        SessionPool(const SessionPool&)            = delete;
+        SessionPool& operator=(const SessionPool&) = delete;
+
+        void ArmTimer();                       ///< Acquire/Release 时重置空闲定时器
+        void ShrinkIdle();                     ///< 后台线程：回收多余空闲槽
+        static void    OnIdleTimer(TimerHandle_t t);  ///< Timer 守护任务：只投递
+        static bool    ShrinkTask(void* arg);         ///< 后台任务体
+        static void    ShrinkFreed(void* arg);        ///< 任务析构（含被 Clear）时清标
+
         #ifdef CONFIG_MY_AW_MAX_CONNECTIONS
             static constexpr size_t kCapacity = CONFIG_MY_AW_MAX_CONNECTIONS;
         #else
             static constexpr size_t kCapacity = 16;
         #endif
-        HttpSession slots_[kCapacity];
-        bool        used_[kCapacity]{};
+        /// 收缩后保留的空闲会话数：复用其内部 string/vector 已撑大的容量，省后续 malloc
+        static constexpr size_t     kMinIdle       = 2;
+        static constexpr uint32_t   kIdleShrinkSec = 30;
+
+        HttpSession* slots_[kCapacity]{};   ///< 已创建的对象；nullptr = 尚未创建
+        bool         used_[kCapacity]{};    ///< 是否被占用
+        uint64_t     tick_[kCapacity]{};    ///< 最近使用序号，越大越"热"
+        uint64_t     tick_seq_{0};          ///< 递增序号
+        size_t       created_{0};           ///< 已创建对象数
+
+        TimerHandle_t      idle_timer_{nullptr};      ///< 一次性空闲收缩定时器
+        std::atomic<bool>  shrink_scheduled_{false};  ///< 收缩任务已在队列/在跑
     };
 
 }  // namespace aw

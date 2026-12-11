@@ -58,7 +58,7 @@ config MY_AW_RX_WINDOW_KB
 
 config MY_AW_MAX_AGGREGATE_BODY_KB
     int "自动聚合进 req.body() 的上限（KB）"
-    default 16
+    default 4
     range 1 1024
     help
         单位 KB，默认 16 KB。超过这个长度的 body 不再整块聚合，只能通过
@@ -66,17 +66,21 @@ config MY_AW_MAX_AGGREGATE_BODY_KB
 
 config MY_AW_WS_QUEUE
     int "单个 WebSocket 连接的待发队列深度（帧数）"
-    default 8
+    default 4
     range 1 64
 
 config MY_AW_WS_MAX_MESSAGE_KB
     int "单条 WebSocket 消息上限（KB，超限 1009 关闭）"
-    default 16
+    default 4
     range 1 256
 
 config MY_AW_WS_FRAME_KB
     int "WebSocket 单帧载荷上限（KB，超出自动分片）"
     default 4
     range 1 64
+
+config DEBUG_ASYNC_WEBSERVER
+    bool "是否打开调试信息"
+    default y
 
 endmenu
