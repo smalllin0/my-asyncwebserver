@@ -176,13 +176,17 @@ namespace aw {
         }
         out += " HTTP/1.1\r\n";
 
+        const bool chunked = (req.body_mode == BodyMode::kChunked);
         const size_t hn = req.HeaderCount();
         for (size_t i = 0; i < hn; ++i) {
             const Header& h = req.HeaderAt(i);
             if (h.name.empty()) continue;
             if (!keep_alive && IEquals(h.name, "Connection")) continue;
+            // chunked 上传不能带 Content-Length；调用方若误设了也在这里挡掉。
+            if (chunked && IEquals(h.name, "Content-Length")) continue;
             AppendHeader(out, h.name.c_str(), h.value);
         }
+        if (chunked) AppendHeader(out, "Transfer-Encoding", "chunked");
         if (!keep_alive) AppendHeader(out, "Connection", "close");
 
         for (const auto& h : extra) {

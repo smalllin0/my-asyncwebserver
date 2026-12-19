@@ -32,6 +32,7 @@ idf_component_register(
         "src/http/HttpMessage.cc"
         "src/http/HttpParser.cc"
         "src/http/HttpSerializer.cc"
+        "src/http/Url.cc"
         "src/http/MultipartReader.cc"
         "src/http/WsCodec.cc"
         "src/server/HttpResponse.cc"
@@ -41,7 +42,8 @@ idf_component_register(
         "src/server/WebSocket.cc"
         "src/server/Handshake.cc"
         "src/server/WebAuthentication.cc"
-        "src/client/HttpClient.cc"
+        "src/client/HttpProtocol.cc"
+        "src/client/AsyncHttpClient.cc"
         "src/client/WsClient.cc"
     INCLUDE_DIRS
         "include"
@@ -50,6 +52,7 @@ idf_component_register(
     REQUIRES
         "my-asynctcp"   # net::ITransport / net::ConnTransport
         "my-tls"        # net::TlsTransport
-        "my-background" # 会话池空闲收缩任务投递
+        "my-background" # 会话池空闲收缩任务投递 + 异步客户端回调调度
+        "lwip"          # 高层客户端 DNS / getaddrinfo
         "mbedtls"
 )
