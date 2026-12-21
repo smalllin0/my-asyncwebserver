@@ -75,8 +75,11 @@ namespace aw {
         uint64_t max_body_bytes{64ull * 1024 * 1024};
         /// @brief 内部最多缓冲多少 body（仅用于异步事件调度，客户端不聚合完整响应）
         size_t max_buffered_bytes{256 * 1024};
-        /// @brief false 时在请求里加 Connection: close
+        /// @brief true 时不在请求里加 Connection: close，且响应结束后保留连接供下一条复用
         bool keep_alive{false};
+        /// @brief 空闲连接保活时长（毫秒）；到期后自动关闭。0 = 永不回收（谨慎使用）
+        /// @note keep_alive=false 时本字段无效。
+        int keep_alive_idle_ms{5000};
     };
 
     /// @brief 异步 HTTP 客户端事件
@@ -144,6 +147,10 @@ namespace aw {
 
         /// @brief 关闭连接并回收；可重复调用
         void Close();
+
+        /// @brief 底层连接是否仍可复用（纯查询，不产生副作用）
+        /// @note 建议在 MyBackground 线程调用；跨线程查询只作参考。
+        bool Reusable() const;
 
         HttpClientError LastError() const;
         std::string LastErrorMessage() const;

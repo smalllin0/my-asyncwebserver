@@ -151,6 +151,7 @@ struct AsyncHttpClient::Impl : std::enable_shared_from_this<Impl> {
     struct PendingStart {
         bool valid{false};
         bool upload{false};
+        int retry_count{0};
         HttpClientRequest request;
         Url url;
         std::string method;
@@ -186,7 +187,28 @@ struct AsyncHttpClient::Impl : std::enable_shared_from_this<Impl> {
     // 建链回调是 C 函数指针 + void*，用 self 保活到 CloseInternal。
     std::shared_ptr<Impl> keepalive;
 
-    ~Impl() { CloseInternal(); }
+    // ---- keep-alive 连接复用 ----
+    // 空闲连接保留 transport/protocol，不关；用一次性 timer 定时回收。
+    // 跨 host/port/scheme 不复用（TLS SNI 也是按 host 建的）。
+    TimerHandle_t idle_timer_{nullptr};
+    std::atomic<bool> idle_close_pending_{false};
+    std::atomic<uint64_t> idle_generation_{0};  // 丢弃"定时器已到期但连接又被复用"的旧回收任务
+    std::string reused_host_;
+    uint16_t reused_port_{0};
+    bool reused_tls_{false};
+
+    // 复用连接失败自动重建一次：服务端 idle 可能比客户端短，悄悄关掉连接。
+    std::atomic<bool> last_request_reused_{false};
+    std::atomic<int> retry_count_{0};
+    std::atomic<uint64_t> request_generation_{0};  // 丢弃旧连接迟到事件
+
+    ~Impl() {
+        CloseInternal();
+        if (idle_timer_ != nullptr) {
+            xTimerDelete(idle_timer_, portMAX_DELAY);
+            idle_timer_ = nullptr;
+        }
+    }
 
     void SetErrorLocked(HttpClientError err, std::string message) {
         error = err;
@@ -251,6 +273,15 @@ struct AsyncHttpClient::Impl : std::enable_shared_from_this<Impl> {
         req.target = url.path;
         req.AddHeader("Host", url.host_header);
 
+        // 自定义头放进本次请求对象：HttpProtocol::Request() 每条都会 Clear()，
+        // 复用连接时不会像 SetHeader()（追加语义）那样逐条累积重复头。
+        for (const auto& h : request.headers) {
+            req.AddHeader(h.name, h.value);
+        }
+        if (!config.keep_alive) {
+            req.AddHeader("Connection", "close");
+        }
+
         if (request.body_mode == HttpClientBodyMode::kFixed) {
             req.AddHeader("Content-Length", std::to_string(request.body.size()));
             req.content_length = request.body.size();
@@ -274,12 +305,133 @@ struct AsyncHttpClient::Impl : std::enable_shared_from_this<Impl> {
         protocol->SetRxTimeout(static_cast<uint16_t>(
             std::max(timeout, 1000) / 1000));
 
-        for (const auto& h : request.headers) {
-            protocol->SetHeader(h.name, h.value);
+        // 注意：这里不能再调 protocol->SetHeader()——它是追加语义，会在
+        // keep-alive 复用时逐条累积。请求头由 BuildRequest() 放入 HttpMessage。
+    }
+
+    // ---- keep-alive 空闲回收 ----
+    // 照搬 HttpServer::SessionPool 的范式：timer 回调只投递，绝不碰连接对象。
+    void EnsureIdleTimer() {
+        if (idle_timer_ != nullptr) return;
+        idle_timer_ = xTimerCreate("HttpIdle", pdMS_TO_TICKS(1000), pdFALSE,
+                                   this, &Impl::OnIdleTimer);
+        if (idle_timer_ == nullptr) {
+            ESP_LOGW(TAG, "keep-alive idle timer create failed");
         }
-        if (!config.keep_alive) {
-            protocol->SetHeader("Connection", "close");
+    }
+
+    void ArmIdleTimer() {
+        int idle_ms = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!config.keep_alive) return;
+            idle_ms = config.keep_alive_idle_ms;
         }
+        if (idle_ms <= 0) return;  // 0 = 永不回收（谨慎使用）
+        EnsureIdleTimer();
+        if (idle_timer_ != nullptr) {
+            xTimerChangePeriod(idle_timer_, pdMS_TO_TICKS(idle_ms), 0);
+        }
+    }
+
+    void StopIdleTimer() {
+        if (idle_timer_ != nullptr) xTimerStop(idle_timer_, 0);
+    }
+
+    static void OnIdleTimer(TimerHandle_t timer) {
+        auto* self = static_cast<Impl*>(pvTimerGetTimerID(timer));
+        if (self == nullptr) return;
+
+        // 已有回收任务在队列/在跑就不重复投递
+        bool expected = false;
+        if (!self->idle_close_pending_.compare_exchange_strong(
+                expected, true, std::memory_order_acq_rel)) {
+            return;
+        }
+        const uint64_t gen = self->idle_generation_.load(std::memory_order_acquire);
+        auto keep = self->shared_from_this();
+        if (!PostToBackground([keep, gen]() {
+                keep->idle_close_pending_.store(false, std::memory_order_release);
+                keep->OnIdleClose(gen);
+            })) {
+            self->idle_close_pending_.store(false, std::memory_order_release);
+        }
+    }
+
+    /// @brief bg 线程执行空闲回收；generation 变了说明连接已被复用，放弃本次回收
+    void OnIdleClose(uint64_t gen) {
+        if (gen != idle_generation_.load(std::memory_order_acquire)) return;
+        bool busy_now = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            busy_now = active || pending.valid;
+        }
+        if (busy_now) return;
+        ESP_LOGD(TAG, "keep-alive idle closed");
+        CloseInternal();
+    }
+
+    /// @brief 当前连接能否给下一条请求复用（bg 线程调用）
+    bool CanReuse(const Url& parsed) {
+        int idle_ms = 0;
+        bool busy = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!config.keep_alive) return false;
+            idle_ms = config.keep_alive_idle_ms;
+            busy = active || pending.valid;
+        }
+        if (idle_ms <= 0 || busy) return false;
+        // Reusable() 只看 transport 是否可写，不看 Busy()，所以上面必须自己查 active。
+        return protocol != nullptr && protocol->Reusable() &&
+               transport != nullptr &&
+               reused_port_ == parsed.port && reused_tls_ == parsed.tls &&
+               reused_host_ == parsed.host_header;
+    }
+
+    /// @brief 把请求写到已就绪的 protocol 上；新连与复用两条路径共用
+    void SendRequestOnProtocol() {
+        ApplyCommonProtocolConfig();
+        aw::HttpMessage req = BuildRequest();
+        auto self = shared_from_this();
+        const uint64_t gen = request_generation_.load(std::memory_order_acquire);
+        HttpProtocol::Callback cb = [self, gen](const HttpProtocol::Event& ev) {
+            // 重试/CloseInternal 后旧连接可能还有迟到事件，必须丢弃。
+            if (self->request_generation_.load(std::memory_order_acquire) != gen) {
+                return;
+            }
+            self->HandleProtocolEvent(ev);
+        };
+        if (upload_mode) {
+            protocol->BeginUpload(req, std::move(cb));
+        } else {
+            protocol->Request(req, std::move(cb));
+        }
+    }
+
+    /// @brief kDone 后保留连接，记录复用目标并启动 idle 回收
+    void KeepAliveIdle() {
+        bool keep = false;
+        int idle_ms = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            keep = !active && !pending.valid && config.keep_alive &&
+                   config.keep_alive_idle_ms > 0 &&
+                   error == HttpClientError::kNone;
+            idle_ms = config.keep_alive_idle_ms;
+        }
+        if (!keep || !protocol || !protocol->Reusable() || transport == nullptr) {
+            CloseInternal();
+            return;
+        }
+
+        reused_host_ = url.host_header;
+        reused_port_ = url.port;
+        reused_tls_ = url.tls;
+        idle_generation_.fetch_add(1, std::memory_order_acq_rel);
+        ArmIdleTimer();
+        ESP_LOGD(TAG, "keep-alive idle: %s (recycle in %dms)",
+                 url.host_header.c_str(), idle_ms);
     }
 
     bool ConnectAsync() {
@@ -355,20 +507,7 @@ struct AsyncHttpClient::Impl : std::enable_shared_from_this<Impl> {
         }
 
         protocol = std::make_unique<HttpProtocol>(transport, /*owns=*/false);
-        ApplyCommonProtocolConfig();
-
-        aw::HttpMessage req = BuildRequest();
-        auto self = shared_from_this();
-        HttpProtocol::Callback cb = [self](const HttpProtocol::Event& ev) {
-            self->HandleProtocolEvent(ev);
-        };
-
-        const bool upload = upload_mode;
-        if (upload) {
-            protocol->BeginUpload(req, std::move(cb));
-        } else {
-            protocol->Request(req, std::move(cb));
-        }
+        SendRequestOnProtocol();
     }
 
     void OnConnectFailed(err_t err) {
@@ -406,6 +545,48 @@ struct AsyncHttpClient::Impl : std::enable_shared_from_this<Impl> {
         dst.head.keep_alive = src.head.keep_alive;
     }
 
+    /// @brief 复用连接上失败时，关掉旧连接并用新连接重发一次。
+    /// @return true 表示本次错误已被吞掉、请求已重新开始，不能再向调用方报 error。
+    bool TryRetryStaleReuse(HttpClientError err) {
+        if (err != HttpClientError::kSendFailed &&
+            err != HttpClientError::kPeerClosed &&
+            err != HttpClientError::kParseError) {
+            return false;
+        }
+        if (!last_request_reused_.load(std::memory_order_acquire)) {
+            return false;
+        }
+        if (retry_count_.fetch_add(1, std::memory_order_acq_rel) != 0) {
+            return false;  // 只重试一次，避免死循环
+        }
+
+        const bool upload = upload_mode;
+        const HttpClientRequest req = request;
+        const Url parsed = url;
+        const std::string method_value = method;
+        Callback cb;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            cb = std::move(callback);
+            callback = nullptr;
+        }
+        // 立刻让旧 protocol 的迟到事件失效；真正的关闭/重发留到 bg 回调返回后，
+        // 避免在 HttpProtocol 自己的回调栈里析构 protocol。
+        request_generation_.fetch_add(1, std::memory_order_acq_rel);
+
+        auto self = shared_from_this();
+        const bool posted = PostToBackground(
+            [self, upload, req, parsed, method_value, cb]() mutable {
+                self->CloseInternal();
+                self->BeginPrepared(upload, req, parsed, method_value, std::move(cb));
+            });
+        if (!posted) {
+            CloseInternal();
+            BeginPrepared(upload, req, parsed, method_value, std::move(cb));
+        }
+        return true;
+    }
+
     void HandleProtocolEvent(const HttpProtocol::Event& pev) {
         AsyncHttpClientEvent ev;
         switch (pev.type) {
@@ -424,6 +605,11 @@ struct AsyncHttpClient::Impl : std::enable_shared_from_this<Impl> {
                 ev.type = AsyncHttpClientEvent::Type::kError;
                 ev.error = MapFailure(pev.failure);
                 ev.message = HttpClientErrorToString(ev.error);
+                if (TryRetryStaleReuse(ev.error)) {
+                    ESP_LOGW(TAG, "keep-alive reuse failed (%s), retry with fresh connection",
+                             ev.message.c_str());
+                    return;  // 错误已被吞掉，BeginPrepared 已重新发起请求
+                }
                 SetError(ev.error, ev.message);
                 break;
             }
@@ -434,11 +620,17 @@ struct AsyncHttpClient::Impl : std::enable_shared_from_this<Impl> {
     void EmitEvent(const AsyncHttpClientEvent& ev) {
         Callback cb;
         bool terminal = false;
+        bool reuse = false;
         {
             std::lock_guard<std::mutex> lock(mutex);
             cb = callback;
             terminal = ev.type == AsyncHttpClientEvent::Type::kDone ||
                        ev.type == AsyncHttpClientEvent::Type::kError;
+            reuse = ev.type == AsyncHttpClientEvent::Type::kDone &&
+                    config.keep_alive && config.keep_alive_idle_ms > 0 &&
+                    error == HttpClientError::kNone &&
+                    protocol != nullptr && protocol->Reusable() &&
+                    transport != nullptr;
             if (terminal) {
                 this->terminal = true;
                 active = false;
@@ -453,10 +645,10 @@ struct AsyncHttpClient::Impl : std::enable_shared_from_this<Impl> {
             in_callback = false;
         }
 
-        SchedulePendingOrClose(terminal);
+        SchedulePendingOrClose(terminal, reuse);
     }
 
-    void SchedulePendingOrClose(bool terminal) {
+    void SchedulePendingOrClose(bool terminal, bool reuse) {
         bool need_post = false;
         {
             std::lock_guard<std::mutex> lock(mutex);
@@ -468,13 +660,21 @@ struct AsyncHttpClient::Impl : std::enable_shared_from_this<Impl> {
 
         auto self = shared_from_this();
         if (need_post) {
+            // 回调里已排下一条：直接走 BeginPrepared，由 CanReuse 决定复用还是重连。
             PostToBackground([self]() {
                 self->RunPendingStart();
             });
         } else if (terminal) {
-            PostToBackground([self]() {
-                self->CloseInternal();
-            });
+            if (reuse) {
+                // 没有下一条：把连接留作保活，投递 idle 登记 + 回收计时。
+                PostToBackground([self]() {
+                    self->KeepAliveIdle();
+                });
+            } else {
+                PostToBackground([self]() {
+                    self->CloseInternal();
+                });
+            }
         }
     }
 
@@ -485,6 +685,7 @@ struct AsyncHttpClient::Impl : std::enable_shared_from_this<Impl> {
             std::lock_guard<std::mutex> lock(mutex);
             pending.valid = true;
             pending.upload = upload;
+            pending.retry_count = retry_count_.load(std::memory_order_acquire);
             pending.request = req;
             pending.url = parsed;
             pending.method = method_value;
@@ -515,13 +716,23 @@ struct AsyncHttpClient::Impl : std::enable_shared_from_this<Impl> {
             pending = {};
             pending_scheduled = false;
         }
+        retry_count_.store(start.retry_count, std::memory_order_release);
         BeginPrepared(start.upload, start.request, start.url, start.method,
                       std::move(start.callback));
     }
 
     bool BeginPrepared(bool upload, const HttpClientRequest& req, const Url& parsed,
                        const std::string& method_value, Callback cb) {
-        CloseInternal();
+        const bool reuse = CanReuse(parsed);
+        request_generation_.fetch_add(1, std::memory_order_acq_rel);
+        last_request_reused_.store(reuse, std::memory_order_release);
+        StopIdleTimer();
+        reused_host_.clear();
+        reused_port_ = 0;
+        reused_tls_ = false;
+        if (!reuse) {
+            CloseInternal();
+        }
         {
             std::lock_guard<std::mutex> lock(mutex);
             ClearErrorLocked();
@@ -535,10 +746,18 @@ struct AsyncHttpClient::Impl : std::enable_shared_from_this<Impl> {
             upload_finished = false;
             terminal = false;
         }
+        if (reuse) {
+            // 连接从空闲态被取走：让已排队的 idle 回收任务失效。
+            idle_generation_.fetch_add(1, std::memory_order_acq_rel);
+            // 跳过 DNS/TCP/TLS，直接在原 transport 上发下一条请求。
+            SendRequestOnProtocol();
+            return true;
+        }
         return ConnectAsync();
     }
 
     bool Start(bool upload, const HttpClientRequest& req, Callback cb) {
+        retry_count_.store(0, std::memory_order_release);
         Url parsed;
         std::string method_value;
         if (!Validate(req, upload, parsed, method_value)) return false;
@@ -546,7 +765,8 @@ struct AsyncHttpClient::Impl : std::enable_shared_from_this<Impl> {
         bool defer = false;
         {
             std::lock_guard<std::mutex> lock(mutex);
-            defer = in_callback || pending.valid;
+            // active 也要排队：共享一个 client 时，第二请求不能打断在途请求。
+            defer = in_callback || pending.valid || active;
         }
 
         if (defer) {
@@ -602,6 +822,10 @@ struct AsyncHttpClient::Impl : std::enable_shared_from_this<Impl> {
     }
 
     void CloseInternal() {
+        StopIdleTimer();
+        reused_host_.clear();
+        reused_port_ = 0;
+        reused_tls_ = false;
         {
             std::lock_guard<std::mutex> lock(mutex);
             active = false;
@@ -688,6 +912,13 @@ void AsyncHttpClient::Close() {
     } else {
         impl_->CloseInternal();
     }
+}
+
+bool AsyncHttpClient::Reusable() const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->config.keep_alive && impl_->config.keep_alive_idle_ms > 0 &&
+           impl_->protocol && impl_->protocol->Reusable() &&
+           impl_->transport != nullptr;
 }
 
 HttpClientError AsyncHttpClient::LastError() const {
